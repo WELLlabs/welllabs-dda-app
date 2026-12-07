@@ -33,6 +33,21 @@ EXPORT_TIMEOUT_S = 20 * 60
 # Kill the child (clean error) before it can push a small host into swapless
 # thrashing. Nal Sarovar peaks ~750 MB; beta has ~800 MB free beside 2 workers.
 EXPORT_MAX_RSS_MB = int(os.environ.get("ATLAS_EXPORT_MAX_RSS_MB", "900"))
+# Don't start a build that can't fit: wait (briefly) for this much MemAvailable.
+EXPORT_MIN_AVAILABLE_MB = int(os.environ.get("ATLAS_EXPORT_MIN_AVAILABLE_MB", "700"))
+_MEMORY_WAIT_S = 60.0
+
+
+def _mem_available_mb() -> float | None:
+    """Host MemAvailable in MB (Linux); None where unavailable."""
+    try:
+        with open("/proc/meminfo") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) / 1024.0
+    except OSError:
+        return None
+    return None
 
 
 class ExportCancelled(Exception):
@@ -97,11 +112,33 @@ def build_atlas_pdf_isolated(
                 if cancel.wait(1.0):
                     raise ExportCancelled()
         try:
+            _wait_for_memory(on_progress, cancel)
             return _run_child(
                 project, observation_zones, hypotheses, out, on_progress, timeout_s, cancel
             )
         finally:
             fcntl.flock(lock_fh, fcntl.LOCK_UN)
+
+
+def _wait_for_memory(
+    on_progress: Callable[[int, str], None] | None, cancel: threading.Event
+) -> None:
+    """Hold off up to a minute while the host is short on memory (e.g. a tile
+    burst), instead of starting a build the kernel will kill halfway through.
+    Proceeds afterwards regardless — the RSS watchdog still guards the build."""
+    import time
+
+    deadline = time.monotonic() + _MEMORY_WAIT_S
+    told = False
+    while True:
+        avail = _mem_available_mb()
+        if avail is None or avail >= EXPORT_MIN_AVAILABLE_MB or time.monotonic() > deadline:
+            return
+        if not told and on_progress:
+            on_progress(3, "Waiting for server memory to free up…")
+            told = True
+        if cancel.wait(2.0):
+            raise ExportCancelled()
 
 
 def _rss_mb(pid: int) -> float | None:
