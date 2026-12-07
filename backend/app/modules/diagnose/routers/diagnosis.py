@@ -612,11 +612,14 @@ def _reports_dir(project_id: str) -> Path:
     return Path(settings.packages_dir) / project_id / "reports"
 
 
-def _run_atlas_export(project_id: str, progress: PackageProgress) -> dict:
-    """Build atlas PDF on disk; return download metadata for SSE done event."""
+def _run_atlas_export(project_id: str, progress: PackageProgress, cancel=None) -> dict:
+    """Build atlas PDF on disk; return download metadata for SSE done event.
+
+    *cancel* (threading.Event) stops the export child when the client goes away.
+    """
     import re
 
-    from app.modules.diagnose.services.diagnosis_atlas import build_atlas_pdf
+    from app.modules.diagnose.services.diagnosis_atlas.isolated import build_atlas_pdf_isolated
 
     with db_cursor() as cur:
         cur.execute(f"{_DETAIL_SELECT} WHERE p.id = %(id)s", {"id": project_id})
@@ -637,12 +640,15 @@ def _run_atlas_export(project_id: str, progress: PackageProgress) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / filename
 
-    build_atlas_pdf(
+    # Child process: memory is returned to the OS afterwards, and an OOM kills only
+    # the export (clear error) instead of the API worker (dropped SSE + 502s).
+    build_atlas_pdf_isolated(
         project=project,
         observation_zones=zones,
         hypotheses=hypotheses,
         output_path=out_path,
-        progress=progress,
+        on_progress=progress.emit,
+        cancel=cancel,
     )
     return {
         "filename": filename,
@@ -678,15 +684,29 @@ async def export_diagnosis_pdf_stream(
             },
         )
 
+    import threading
+
+    from app.modules.diagnose.services.diagnosis_atlas.isolated import ExportCancelled
+
+    cancel = threading.Event()
+
     async def run_export() -> None:
         progress = PackageProgress(on_event=on_progress)
         try:
             result = await loop.run_in_executor(
                 None,
-                lambda: _run_atlas_export(project_id, progress),
+                lambda: _run_atlas_export(project_id, progress, cancel),
             )
             await queue.put({"type": "done", "percent": 100, "result": result})
-        except ValueError as exc:
+        except asyncio.CancelledError:
+            # Tab closed / navigated away: the SSE generator cancels this task.
+            # Stop the export child instead of letting it run on unseen.
+            cancel.set()
+            raise
+        except ExportCancelled:
+            return
+        except (ValueError, RuntimeError) as exc:
+            # RuntimeError = user-facing message from the isolated export child.
             await queue.put({"type": "error", "message": str(exc)})
         except Exception as exc:
             await queue.put({"type": "error", "message": f"PDF export failed: {exc}"})

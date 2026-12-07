@@ -1,6 +1,7 @@
 import httpx
 import boto3
 import json
+import logging
 import math
 import time
 import asyncio
@@ -19,6 +20,10 @@ from rasterio.warp import transform_geom
 from rio_tiler.io import Reader
 from rio_tiler.models import ImageData
 from shapely.geometry import shape as shp_shape
+
+from app.modules.diagnose.services.bounded import ClientGone, run_bounded
+
+logger = logging.getLogger(__name__)
 
 # Cap heavy clip/analysis work per worker.
 #
@@ -40,6 +45,9 @@ _tile_sem = asyncio.Semaphore(4)
 _batch_sem = asyncio.Semaphore(1)
 _batch_inner_sem = asyncio.Semaphore(2)
 _prewarm_sem = asyncio.Semaphore(1)
+_prewarm_job_sem = asyncio.Semaphore(1)
+# NOTE: run thread work through services.bounded.run_bounded — it holds the slot
+# until the thread actually finishes, so timeouts / closed tabs can't stack work.
 
 # Hard budgets under Cloudflare's ~100s proxy timeout. Prefer 503 over hang→502.
 _VECTOR_CLIP_TIMEOUT_S = 45.0
@@ -1003,6 +1011,7 @@ async def list_cog_layers(
 async def cog_watershed_image(
     layer_id: str,
     project_id: str,
+    request: Request,
     user: dict = Depends(get_current_user),
 ):
     """Return one colormap PNG clipped to the project watershed (for large non-COG rasters)."""
@@ -1027,10 +1036,18 @@ async def cog_watershed_image(
 
     try:
         http_url = _presigned_url_cached(key)
-        content = await asyncio.wait_for(
-            asyncio.to_thread(_render_watershed_image, http_url, feature, layer_cfg),
+        # Previously uncapped: every concurrent request rendered a full watershed image.
+        content = await run_bounded(
+            _heavy_clip_sem,
+            _render_watershed_image,
+            http_url,
+            feature,
+            layer_cfg,
             timeout=_WATERSHED_IMAGE_TIMEOUT_S,
+            request=request,
         )
+    except ClientGone:
+        return Response(status_code=499)
     except asyncio.TimeoutError as exc:
         raise HTTPException(
             503, "Watershed image timed out — retry in a moment."
@@ -1066,23 +1083,35 @@ async def prewarm_cog_layers(
     geom = feature.get("geometry") or feature
 
     async def _warm_one(cfg: LayerConfig) -> None:
+        # _prewarm_job_sem keeps a timed-out warm job counted until its thread ends,
+        # so prewarm never runs more than one heavy job at a time.
         try:
             http_url = _presigned_url_cached(cfg.s3_key)
             if cfg.tile_strategy == "watershed_image":
                 cache_key = (cfg.s3_key, project_id)
                 if _watershed_image_cache_get(cache_key) is None:
-                    content = await asyncio.wait_for(
-                        asyncio.to_thread(_render_watershed_image, http_url, feature, cfg),
+                    content = await run_bounded(
+                        _prewarm_job_sem,
+                        _render_watershed_image,
+                        http_url,
+                        feature,
+                        cfg,
                         timeout=_PREWARM_LAYER_TIMEOUT_S,
+                        request=request,
                     )
                     _watershed_image_cache_set(cache_key, content)
             elif cfg.render_type == "continuous":
-                await asyncio.wait_for(
-                    asyncio.to_thread(_watershed_elev_range, cfg.s3_key, http_url, geom),
+                await run_bounded(
+                    _prewarm_job_sem,
+                    _watershed_elev_range,
+                    cfg.s3_key,
+                    http_url,
+                    geom,
                     timeout=_PREWARM_LAYER_TIMEOUT_S,
+                    request=request,
                 )
         except Exception:
-            pass  # best-effort — a failure here doesn't affect the user
+            pass  # best-effort (incl. ClientGone) — a failure here doesn't affect the user
 
     cog_cfgs = [
         cfg for cfg in get_catalog().layers
@@ -1115,6 +1144,7 @@ async def proxy_cog_tile(
     z: int,
     x: int,
     y: int,
+    request: Request,
     bbox: str | None = None,
     project_id: str | None = None,
     user: dict = Depends(get_current_user),
@@ -1154,39 +1184,44 @@ async def proxy_cog_tile(
                 return Response(
                     content=cached,
                     media_type="image/png",
-                    headers={"Cache-Control": "public, max-age=3600"},
+                    headers={"Cache-Control": "private, max-age=3600"},
                 )
 
             # Cap concurrent tile renders so MapLibre tile storms cannot saturate
             # the thread pool and starve /projects / auth (Cloudflare 502).
+            def _tile_job() -> bytes:
+                elev_range = None
+                if layer_cfg and layer_cfg.render_type == "continuous":
+                    elev_range = _watershed_elev_range(key, http_url, ws_geom)
+                return _render_clipped_tile(
+                    http_url, z, x, y, feature, layer_cfg, elev_range
+                )
+
+            content: bytes | None = None
             try:
-                async with _tile_sem:
-                    elev_range = None
-                    if layer_cfg and layer_cfg.render_type == "continuous":
-                        elev_range = await asyncio.wait_for(
-                            asyncio.to_thread(
-                                _watershed_elev_range, key, http_url, ws_geom
-                            ),
-                            timeout=_TILE_RENDER_TIMEOUT_S,
-                        )
-                    try:
-                        content = await asyncio.wait_for(
-                            asyncio.to_thread(
-                                _render_clipped_tile,
-                                http_url,
-                                z,
-                                x,
-                                y,
-                                feature,
-                                layer_cfg,
-                                elev_range,
-                            ),
-                            timeout=_TILE_RENDER_TIMEOUT_S,
-                        )
-                    except Exception:
-                        content = _TRANSPARENT_TILE
+                # Slot held until the render thread really ends; skipped entirely
+                # if MapLibre already cancelled the tile / the tab closed.
+                content = await run_bounded(
+                    _tile_sem, _tile_job, timeout=_TILE_RENDER_TIMEOUT_S, request=request
+                )
+            except ClientGone:
+                return Response(status_code=499)
             except asyncio.TimeoutError:
-                content = _TRANSPARENT_TILE
+                logger.warning("COG tile render timed out %s z=%s x=%s y=%s", layer_id, z, x, y)
+            except Exception:
+                logger.warning(
+                    "COG tile render failed %s z=%s x=%s y=%s", layer_id, z, x, y,
+                    exc_info=True,
+                )
+
+            if content is None:
+                # Transient failure (timeout / S3 hiccup under load). Never cache it —
+                # previously a blank tile was cached in-process and in the browser for
+                # 1 h, leaving permanent holes. 503 + no-store lets MapLibre retry.
+                return Response(
+                    status_code=503,
+                    headers={"Cache-Control": "no-store", "Retry-After": "2"},
+                )
 
             _tile_cache_set(cache_key, content)
             return Response(
@@ -1333,6 +1368,7 @@ async def list_vector_layers(
 @router.get("/watershed/hierarchy")
 async def watershed_hierarchy_layers(
     project_id: str,
+    request: Request,
     user: dict = Depends(get_current_user),
 ):
     """Basin / sub-basin / L7 / L12 / rivers clipped to the project AOI."""
@@ -1342,11 +1378,11 @@ async def watershed_hierarchy_layers(
     from app.modules.diagnose.services.preview_context import project_hierarchy_map_layers
 
     try:
-        async with _heavy_clip_sem:
-            layers = await asyncio.wait_for(
-                asyncio.to_thread(project_hierarchy_map_layers, geom),
-                timeout=55.0,
-            )
+        layers = await run_bounded(
+            _heavy_clip_sem, project_hierarchy_map_layers, geom, timeout=55.0, request=request
+        )
+    except ClientGone:
+        return Response(status_code=499)
     except asyncio.TimeoutError as exc:
         raise HTTPException(
             504, "Watershed hierarchy timed out — retry; the server may still be warming FGB caches."
@@ -1364,6 +1400,7 @@ async def watershed_hierarchy_layers(
 async def clipped_vector_layer_data(
     layer_id: str,
     project_id: str,
+    request: Request,
     user: dict = Depends(get_current_user),
 ):
     """Return watershed-clipped GeoJSON for map rendering (not the full national FGB)."""
@@ -1384,13 +1421,18 @@ async def clipped_vector_layer_data(
     try:
         # Cap concurrent S3 FGB reads; hard timeout under Cloudflare ~100s budget
         # so hung clips return 503 (retryable) instead of hanging into a CF 502.
-        async with _vector_clip_sem:
-            geojson = await asyncio.wait_for(
-                asyncio.to_thread(
-                    clipped_vector_geojson_for_watershed, cfg.s3_key, vector_url, geom, cfg
-                ),
-                timeout=_VECTOR_CLIP_TIMEOUT_S,
-            )
+        geojson = await run_bounded(
+            _vector_clip_sem,
+            clipped_vector_geojson_for_watershed,
+            cfg.s3_key,
+            vector_url,
+            geom,
+            cfg,
+            timeout=_VECTOR_CLIP_TIMEOUT_S,
+            request=request,
+        )
+    except ClientGone:
+        return Response(status_code=499)
     except asyncio.TimeoutError as exc:
         raise HTTPException(
             503, "Vector clip timed out — retry in a moment."
@@ -1480,12 +1522,17 @@ async def batch_layer_analysis(
 
     async def _one(cfg: LayerConfig) -> LayerAnalysisResponse:
         try:
-            async with _batch_inner_sem:
-                result = await asyncio.wait_for(
-                    asyncio.to_thread(_run_layer_analysis_sync, cfg, geom),
-                    timeout=_BATCH_LAYER_TIMEOUT_S,
-                )
+            result = await run_bounded(
+                _batch_inner_sem,
+                _run_layer_analysis_sync,
+                cfg,
+                geom,
+                timeout=_BATCH_LAYER_TIMEOUT_S,
+                request=request,
+            )
             return _analysis_response(cfg, result)
+        except ClientGone:
+            raise
         except Exception as exc:
             meaning = cfg.meaning or cfg.interpretation
             return LayerAnalysisResponse(
@@ -1519,6 +1566,8 @@ async def batch_layer_analysis(
         except asyncio.TimeoutError:
             # Partial results beat hanging until Cloudflare returns HTML 502.
             pass
+        except ClientGone:
+            return Response(status_code=499)
     return BatchAnalysisResponse(analyses=list(analyses))
 
 
@@ -1526,6 +1575,7 @@ async def batch_layer_analysis(
 async def analyze_vector_layer(
     layer_id: str,
     project_id: str,
+    request: Request,
     user: dict = Depends(get_current_user),
 ):
     """Watershed-clipped stats + Evidence / meaning / uncertainty / field check."""
@@ -1534,11 +1584,16 @@ async def analyze_vector_layer(
     feature = _watershed_feature(project_id)
     geom = feature.get("geometry") or feature
     try:
-        async with _heavy_clip_sem:
-            result = await asyncio.wait_for(
-                asyncio.to_thread(_run_layer_analysis_sync, cfg, geom),
-                timeout=_ANALYSIS_TIMEOUT_S,
-            )
+        result = await run_bounded(
+            _heavy_clip_sem,
+            _run_layer_analysis_sync,
+            cfg,
+            geom,
+            timeout=_ANALYSIS_TIMEOUT_S,
+            request=request,
+        )
+    except ClientGone:
+        return Response(status_code=499)
     except asyncio.TimeoutError as exc:
         raise HTTPException(
             503, "Layer analysis timed out — retry in a moment."
@@ -1550,7 +1605,8 @@ async def analyze_vector_layer(
 async def analyze_cog_layer(
     layer_id: str,
     project_id: str,
+    request: Request,
     user: dict = Depends(get_current_user),
 ):
     """Watershed-clipped analysis for a COG layer (e.g. DEM)."""
-    return await analyze_vector_layer(layer_id, project_id, user)
+    return await analyze_vector_layer(layer_id, project_id, request, user)

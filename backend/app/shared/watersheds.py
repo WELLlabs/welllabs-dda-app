@@ -19,6 +19,13 @@ from shapely.geometry.base import BaseGeometry
 from shapely.ops import unary_union
 
 from app.shared.config import settings
+from app.shared.village_store import (
+    VillageStore,
+    build_lock,
+    build_village_db,
+    iter_jsonl_records,
+    read_meta,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -159,11 +166,10 @@ _STATE_BBOXES: dict[str, tuple[float, float, float, float]] = {
 }
 _INDIA_BBOX = (68.0, 6.0, 98.0, 38.0)
 
-_village_name_index: list[dict] | None = None
-_village_by_id: dict[str, dict] | None = None
-_village_states_sorted: list[str] = []
-_village_districts_by_state: dict[str, list[str]] = {}
-_village_by_state_district: dict[tuple[str, str], list[dict]] = {}
+# Shared on-disk SQLite lookup (see app.shared.village_store) — replaces the
+# ~740 MB-per-worker in-memory dict index.
+_village_store: VillageStore | None = None
+_village_upgrade_tried = False
 _village_index_lock = threading.Lock()
 _enriched_states: set[str] = set()
 _enrich_lock = threading.Lock()
@@ -1038,19 +1044,6 @@ def _index_centroid_coverage(records: list[dict]) -> float:
     return with_c / len(records)
 
 
-def _index_state_count(records: list[dict]) -> int:
-    """Distinct usable state labels (skips numeric junk like ``0.0``)."""
-    states: set[str] = set()
-    for row in records:
-        raw = str(row.get("state") or "").strip()
-        if not raw or raw.lower() in {"0", "0.0", "nan", "none"}:
-            continue
-        if re.fullmatch(r"-?\d+(\.\d+)?", raw):
-            continue
-        states.add(raw.lower())
-    return len(states)
-
-
 # Stale pan-India caches from the pre-rename lookup only had ~15 states.
 _MIN_VILLAGE_LOOKUP_STATES = 20
 
@@ -1101,52 +1094,25 @@ def _download_villages_lookup_from_s3(dest: Path) -> bool:
     return False
 
 
+def _village_db_path() -> Path:
+    return Path(settings.packages_dir) / "Village_pan_India_lookup.sqlite"
+
+
 def _set_village_indexes(records: list[dict]) -> list[dict]:
-    global _village_name_index, _village_by_id
-    records.sort(key=lambda r: r["name_l"])
-    _village_name_index = records
-    _village_by_id = {r["id"]: r for r in records if r.get("id")}
-    _rebuild_village_lookup_indexes(records)
+    """Activate a lookup built from *records* (tests / in-process rebuilds)."""
+    global _village_store
+    import tempfile
+
+    db_path = Path(tempfile.mkdtemp(prefix="villages-")) / "villages.sqlite"
+    build_village_db(records, db_path, source="records")
+    _village_store = VillageStore(db_path)
     return records
 
 
-def _rebuild_village_lookup_indexes(records: list[dict]) -> None:
-    global _village_states_sorted, _village_districts_by_state, _village_by_state_district
-    states: set[str] = set()
-    districts_by_state: dict[str, set[str]] = {}
-    by_sd: dict[tuple[str, str], list[dict]] = {}
-    for row in records:
-        state_raw = row.get("state")
-        district_raw = row.get("district")
-        if not state_raw:
-            continue
-        state_text = str(state_raw).strip()
-        # Drop census-code leftovers that leaked into the lookup as labels.
-        if not state_text or state_text.lower() in {"0", "0.0", "nan", "none"}:
-            continue
-        if re.fullmatch(r"-?\d+(\.\d+)?", state_text):
-            continue
-        states.add(state_text)
-        state_key = state_text.lower()
-        if not district_raw:
-            continue
-        district_key = str(district_raw).lower()
-        districts_by_state.setdefault(state_key, set()).add(district_raw)
-        key = (state_key, district_key)
-        bucket = by_sd.setdefault(key, [])
-        bucket.append(
-            {
-                "id": row["id"],
-                "name": row["name"],
-                "district": district_raw,
-                "state": state_text,
-            }
-        )
-    _village_states_sorted = sorted(states, key=str.lower)
-    _village_districts_by_state = {
-        s: sorted(ds, key=str.lower) for s, ds in districts_by_state.items()
-    }
-    _village_by_state_district = by_sd
+def _village_meta_is_poor(meta: dict) -> bool:
+    # Old villages_lookup.jsonl (~15 states) was copied to the pan-India key;
+    # keep trying S3 until the lookup is national with usable centroids.
+    return (meta.get("coverage") or 0.0) < 0.5 or len(meta.get("states") or []) < _MIN_VILLAGE_LOOKUP_STATES
 
 
 def warm_state_village_centroids_async(state: str) -> None:
@@ -1162,36 +1128,14 @@ def warm_state_village_centroids_async(state: str) -> None:
     ).start()
 
 
-def _load_village_index_from_cache(path: Path) -> list[dict] | None:
-    if not path.is_file():
-        return None
-    records: list[dict] = []
+def _build_village_db_from_jsonl(src: Path, db_path: Path) -> dict | None:
+    """Stream a lookup JSONL into the SQLite DB; returns its meta or None on failure."""
     try:
-        with path.open(encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                row = json.loads(line)
-                name = str(row.get("name") or "").strip()
-                vid = str(row.get("id") or "").strip()
-                if not name or not vid:
-                    continue
-                rec = {
-                    "id": vid,
-                    "name": name,
-                    "name_l": name.lower(),
-                    "district": row.get("district") or None,
-                    "state": row.get("state") or None,
-                }
-                if row.get("lng") is not None and row.get("lat") is not None:
-                    rec["lng"] = float(row["lng"])
-                    rec["lat"] = float(row["lat"])
-                records.append(rec)
+        build_village_db(iter_jsonl_records(src), db_path, source=src.name)
     except Exception as exc:
-        logger.warning("Failed to read village name index cache %s: %s", path, exc)
+        logger.warning("Failed to build village lookup DB from %s: %s", src, exc)
         return None
-    return records or None
+    return read_meta(db_path)
 
 
 def _write_village_index_cache(path: Path, records: list[dict]) -> None:
@@ -1326,72 +1270,73 @@ def _schedule_village_index_rebuild() -> None:
     threading.Thread(target=_run, name="village-index-rebuild", daemon=True).start()
 
 
-def ensure_village_name_index(*, force_rebuild: bool = False) -> list[dict]:
-    """Load national village lookup (id/name/state/district + centroids when available).
+def ensure_village_name_index(*, force_rebuild: bool = False) -> VillageStore:
+    """Open the national village lookup (shared SQLite file under packages_dir).
 
-    Preference order:
-      1. In-memory
-      2. Local packages_dir/Village_pan_India_lookup.jsonl (or legacy villages_lookup.jsonl)
-      3. Download from S3 (new key, then legacy villages_lookup.jsonl)
-      4. Background rebuild from Village_pan_India.fgb (request path does not wait)
+    The DB persists across deploys and is shared by all workers. If it is missing,
+    it is built (streaming, low memory) from, in order:
+      1. Local packages_dir/Village_pan_India_lookup.jsonl (or legacy villages_lookup.jsonl)
+      2. Download from S3 (new key, then legacy villages_lookup.jsonl)
+      3. Background rebuild from Village_pan_India.fgb (request path does not wait)
     """
-    global _village_name_index
-    if _village_name_index is not None and not force_rebuild:
-        return _village_name_index
+    global _village_store, _village_upgrade_tried
+    if _village_store is not None and not force_rebuild:
+        return _village_store
     with _village_index_lock:
-        if _village_name_index is not None and not force_rebuild:
-            return _village_name_index
+        if _village_store is not None and not force_rebuild:
+            return _village_store
 
+        db_path = _village_db_path()
         lookup_path = _village_index_cache_path()
         legacy_path = Path(settings.packages_dir) / _LEGACY_VILLAGE_LOOKUP_FILENAME
 
-        if not force_rebuild:
-            cached = _load_village_index_from_cache(lookup_path)
-            if cached is None:
-                cached = _load_village_index_from_cache(legacy_path)
-                if cached is not None:
-                    logger.info(
-                        "Loaded legacy village index from %s (%s rows)",
-                        legacy_path.name,
-                        len(cached),
-                    )
-            if cached is not None:
-                coverage = _index_centroid_coverage(cached)
-                states_n = _index_state_count(cached)
-                # Old villages_lookup.jsonl (~15 states) was copied to the pan-India
-                # key; keep refreshing from S3 until the disk cache is national.
-                need_upgrade = coverage < 0.5 or states_n < _MIN_VILLAGE_LOOKUP_STATES
-                if need_upgrade and _download_villages_lookup_from_s3(lookup_path):
-                    upgraded = _load_village_index_from_cache(lookup_path)
-                    if upgraded is not None:
-                        up_states = _index_state_count(upgraded)
-                        up_cov = _index_centroid_coverage(upgraded)
-                        if up_states > states_n or (up_cov >= 0.5 and up_cov > coverage):
-                            logger.info(
-                                "Upgraded village lookup from S3 (%s rows, %s states, %.0f%% centroids)",
-                                len(upgraded),
-                                up_states,
-                                100 * up_cov,
-                            )
-                            return _set_village_indexes(upgraded)
-                logger.info(
-                    "Loaded village index from cache (%s rows, %s states, %.0f%% centroids)",
-                    len(cached),
-                    states_n,
-                    100 * coverage,
+        if force_rebuild:
+            records = _build_village_name_index_from_fgb()
+            _write_village_index_cache(lookup_path, records)
+            if _index_centroid_coverage(records) < 0.5:
+                logger.warning(
+                    "Village index has no centroids — run "
+                    "`python scripts/build_village_lookup.py --upload` for fast dropdowns "
+                    "and map-click-style village resolve."
                 )
-                return _set_village_indexes(cached)
+            with build_lock(db_path):
+                build_village_db(records, db_path, source="fgb")
+            del records
+            _village_store = VillageStore(db_path)
+            return _village_store
 
-            if _download_villages_lookup_from_s3(lookup_path):
-                cached = _load_village_index_from_cache(lookup_path)
-                if cached is not None:
-                    logger.info(
-                        "Loaded village lookup from S3 (%s rows, %.0f%% centroids)",
-                        len(cached),
-                        100 * _index_centroid_coverage(cached),
+        # Cross-process: one worker builds, the others wait and then just open it.
+        with build_lock(db_path):
+            meta = read_meta(db_path)
+            if meta is None:
+                src = next((p for p in (lookup_path, legacy_path) if p.is_file()), None)
+                if src is None and _download_villages_lookup_from_s3(lookup_path):
+                    src = lookup_path
+                if src is not None:
+                    meta = _build_village_db_from_jsonl(src, db_path)
+
+            if meta is not None and _village_meta_is_poor(meta) and not _village_upgrade_tried:
+                _village_upgrade_tried = True
+                if _download_villages_lookup_from_s3(lookup_path):
+                    cand_path = db_path.with_name(db_path.name + ".candidate")
+                    cand = _build_village_db_from_jsonl(lookup_path, cand_path)
+                    better = cand is not None and (
+                        len(cand.get("states") or []) > len(meta.get("states") or [])
+                        or (cand["coverage"] >= 0.5 and cand["coverage"] > meta["coverage"])
                     )
-                    return _set_village_indexes(cached)
+                    if better:
+                        os.replace(cand_path, db_path)
+                        meta = cand
+                        logger.info(
+                            "Upgraded village lookup from S3 (%s rows, %s states, %.0f%% centroids)",
+                            meta["rows"],
+                            len(meta["states"]),
+                            100 * meta["coverage"],
+                        )
+                    else:
+                        cand_path.unlink(missing_ok=True)
 
+        if meta is None:
             # Missing prebuilt lookup: do not block API behind a multi-minute FGB rebuild.
             _schedule_village_index_rebuild()
             raise RuntimeError(
@@ -1399,16 +1344,14 @@ def ensure_village_name_index(*, force_rebuild: bool = False) -> list[dict]:
                 "Background rebuild started — retry shortly, or run "
                 "`python scripts/build_village_lookup.py --upload`."
             )
-
-        records = _build_village_name_index_from_fgb()
-        _write_village_index_cache(lookup_path, records)
-        if _index_centroid_coverage(records) < 0.5:
-            logger.warning(
-                "Village index has no centroids — run "
-                "`python scripts/build_village_lookup.py --upload` for fast dropdowns "
-                "and map-click-style village resolve."
-            )
-        return _set_village_indexes(records)
+        logger.info(
+            "Village lookup DB ready (%s rows, %s states, %.0f%% centroids)",
+            meta["rows"],
+            len(meta.get("states") or []),
+            100 * (meta.get("coverage") or 0.0),
+        )
+        _village_store = VillageStore(db_path)
+        return _village_store
 
 
 def warm_village_name_index() -> None:
@@ -1420,7 +1363,7 @@ def warm_village_name_index() -> None:
 
 
 def ensure_state_village_centroids(state: str) -> None:
-    """Spatial-read one state bbox and attach centroids to the in-memory index.
+    """Spatial-read one state bbox and write centroids into the shared lookup DB.
 
     No-op when the prebuilt lookup already has centroids for this state.
     """
@@ -1432,16 +1375,10 @@ def ensure_state_village_centroids(state: str) -> None:
     with _enrich_lock:
         if s in _enriched_states:
             return
-        ensure_village_name_index()
-        if _village_by_id is None:
-            return
+        store = ensure_village_name_index()
         # Prebuilt lookup already has centroids — do not re-hit S3 on dropdown/select.
-        state_rows = [
-            r
-            for r in (_village_name_index or [])
-            if str(r.get("state") or "").strip().lower() == s
-        ]
-        if state_rows and _index_centroid_coverage(state_rows) >= 0.8:
+        coverage = store.state_coverage(s)
+        if coverage is not None and coverage >= 0.8:
             _enriched_states.add(s)
             return
         bbox = _STATE_BBOXES.get(s, _INDIA_BBOX)
@@ -1455,22 +1392,22 @@ def ensure_state_village_centroids(state: str) -> None:
             logger.warning("Centroid enrich failed for %s: %s", s, exc)
             return
         geoms = table.column(geom_col) if geom_col in table.column_names else None
-        updated = 0
+        updates: list[tuple[float, float, str]] = []
         for i in range(table.num_rows):
+            if geoms is None:
+                break
             props = _row_props(table, i)
             vid = _village_id_str(_pick_prop(props, _VILLAGE_ID_KEYS))
             if not vid:
-                continue
-            rec = _village_by_id.get(vid)
-            if rec is None or geoms is None:
                 continue
             geom = _geom_from_cell(geoms[i].as_py())
             if geom is None or geom.is_empty:
                 continue
             c = geom.centroid
-            rec["lng"] = float(c.x)
-            rec["lat"] = float(c.y)
-            updated += 1
+            updates.append((float(c.x), float(c.y), vid))
+        del table, geoms
+        # UPDATE by id: ids not in the lookup are no-ops (same as the old dict lookup).
+        updated = store.update_centroids(updates)
         _enriched_states.add(s)
         logger.info(
             "Enriched %s village centroids for %s in %.1fs",
@@ -1481,10 +1418,7 @@ def ensure_state_village_centroids(state: str) -> None:
 
 
 def _village_record_by_id(village_id: str) -> dict | None:
-    ensure_village_name_index()
-    if _village_by_id is None:
-        return None
-    return _village_by_id.get(str(village_id).strip())
+    return ensure_village_name_index().record_by_id(village_id)
 
 
 def search_villages(
@@ -1506,38 +1440,14 @@ def search_villages(
     q_lower = q.lower()
 
     try:
-        index = ensure_village_name_index()
+        store = ensure_village_name_index()
     except Exception as exc:
         logger.warning("Village search index unavailable: %s", exc)
         raise ValueError(f"Village search failed: {exc}") from exc
 
-    starts: list[dict] = []
-    contains: list[dict] = []
-    first = q_lower[0]
-    pool = [r for r in index if r["name_l"] and r["name_l"][0] == first]
-    if not pool:
-        pool = index
-
-    for row in pool:
-        name_l = row["name_l"]
-        if q_lower not in name_l:
-            continue
-        hit = {
-            "id": row["id"],
-            "name": row["name"],
-            "district": row.get("district"),
-            "state": row.get("state"),
-        }
-        if name_l.startswith(q_lower):
-            starts.append(hit)
-            if len(starts) >= limit:
-                return starts
-        else:
-            contains.append(hit)
-            if len(starts) + len(contains) >= limit * 3:
-                break
-
-    return (starts + contains)[:limit]
+    # Indexed prefix range first, then substring matches within the same
+    # first-letter pool — no per-worker in-memory copy of 842k villages.
+    return store.search(q_lower, limit)
 
 
 def _village_id_matches(props: dict, vid: str) -> bool:
@@ -1730,18 +1640,17 @@ def resolve_village_watersheds(
 
 
 def list_village_states() -> list[str]:
-    ensure_village_name_index()
-    return list(_village_states_sorted)
+    return ensure_village_name_index().states()
 
 
 def list_village_districts(state: str) -> list[str]:
     s = (state or "").strip().lower()
     if not s:
         raise ValueError("state is required")
-    ensure_village_name_index()
+    store = ensure_village_name_index()
     # Kick warm early so by-district rarely blocks on first open.
     warm_state_village_centroids_async(state)
-    return list(_village_districts_by_state.get(s, []))
+    return store.districts(s)
 
 
 def _norm_place_token(value: str) -> str:
@@ -1761,17 +1670,19 @@ def _resolve_district_bucket_key(state_key: str, district: str) -> tuple[str, st
     if not state_key or not d_raw:
         return None
     d_key = d_raw.lower()
-    if (state_key, d_key) in _village_by_state_district:
+    store = ensure_village_name_index()
+    if store.has_bucket(state_key, d_key):
         return state_key, d_key
 
     target = _norm_place_token(d_raw)
     if not target:
         return None
-    for cand in _village_districts_by_state.get(state_key, []):
+    candidates = store.districts(state_key)
+    for cand in candidates:
         if _norm_place_token(cand) == target:
             return state_key, str(cand).lower()
     # Partial contains either way (e.g. "thiruvallur district")
-    for cand in _village_districts_by_state.get(state_key, []):
+    for cand in candidates:
         cn = _norm_place_token(cand)
         if target in cn or cn in target:
             return state_key, str(cand).lower()
@@ -1789,36 +1700,24 @@ def list_villages_for_district(
     d = (district or "").strip().lower()
     if not s or not d:
         raise ValueError("state and district are required")
-    ensure_village_name_index()
+    store = ensure_village_name_index()
     # Dropdown must stay instant — use prebuilt lookup only (no live S3 enrich).
     q_lower = (q or "").strip().lower()
 
     resolved = _resolve_district_bucket_key(s, d)
-    rows = list(_village_by_state_district.get(resolved, [])) if resolved else []
+    rows = store.bucket_rows(*resolved) if resolved else []
     if not rows:
-        # Last resort: scan index for fuzzy state+district (handles odd casing/spacing).
+        # Last resort: fuzzy state+district match (odd casing/spacing) over the
+        # small state/district catalog, then indexed bucket reads — no full scan.
         target_state = _norm_place_token(s)
         target_district = _norm_place_token(d)
-        index = _village_name_index or []
-        rows = []
-        seen: set[str] = set()
-        for row in index:
-            if _norm_place_token(str(row.get("state") or "")) != target_state:
+        for state_text in store.states():
+            if _norm_place_token(state_text) != target_state:
                 continue
-            if _norm_place_token(str(row.get("district") or "")) != target_district:
-                continue
-            rid = str(row.get("id") or "")
-            if not rid or rid in seen:
-                continue
-            seen.add(rid)
-            rows.append(
-                {
-                    "id": row["id"],
-                    "name": row["name"],
-                    "district": row.get("district"),
-                    "state": row.get("state"),
-                }
-            )
+            state_key = state_text.lower()
+            for cand in store.districts(state_key):
+                if _norm_place_token(str(cand)) == target_district:
+                    rows.extend(store.bucket_rows(state_key, str(cand).lower()))
 
     # Deduplicate identical census ids while preserving order
     deduped: list[dict] = []
@@ -1834,6 +1733,16 @@ def list_villages_for_district(
     if q_lower:
         rows = [r for r in rows if q_lower in str(r.get("name") or "").lower()]
     rows.sort(key=lambda r: str(r.get("name") or "").lower())
-    if limit is None:
-        return rows
-    return rows[: max(1, min(int(limit), 10_000))]
+    if limit is not None:
+        rows = rows[: max(1, min(int(limit), 10_000))]
+    # Index buckets hold shared full records — return only the public fields,
+    # and never hand out (mutable) index rows.
+    return [
+        {
+            "id": r["id"],
+            "name": r["name"],
+            "district": r.get("district"),
+            "state": (str(r.get("state")).strip() or None) if r.get("state") else None,
+        }
+        for r in rows
+    ]

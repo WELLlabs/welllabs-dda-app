@@ -233,7 +233,7 @@
 					const overlay = overlayLayers.some((o) => id.startsWith(`vec-${o.id}-`));
 					if (!overlay) setLayerVisibility(id, false);
 				} else if (id.startsWith('cog-')) {
-					if (map.getLayer(id)) map.setPaintProperty(id, 'raster-opacity', 0);
+					setCogVisible(id, false);
 				}
 			}
 			// Explicitly clear WISER rank siblings (shared FGB → easy to leave stacked).
@@ -256,11 +256,7 @@
 				setLayerVisibility(`vec-${l.id}-line-halo`, visible);
 				setLayerVisibility(`vec-${l.id}-label`, visible);
 			} else {
-				// COG: opacity instead of visibility — tiles keep streaming while "hidden"
-				const cogId = `cog-${l.id}`;
-				if (map?.getLayer(cogId)) {
-					map.setPaintProperty(cogId, 'raster-opacity', visible ? 0.85 : 0);
-				}
+				setCogVisible(`cog-${l.id}`, visible);
 			}
 		}
 	}
@@ -1560,6 +1556,22 @@
 		map.setLayoutProperty(layerId, 'visibility', visible ? 'visible' : 'none');
 	}
 
+	/**
+	 * Show/hide a COG layer. Tiled sources are fully hidden (visibility: none) when off so
+	 * MapLibre stops requesting their tiles — keeping every COG "visible at opacity 0"
+	 * multiplied tile requests by the layer count, saturated the backend render queue
+	 * (blank/blurry tiles) and starved PDF export. Single-image sources stay visible at
+	 * opacity 0 so their one image is prefetched for instant switching.
+	 * @param {string} cogId
+	 * @param {boolean} visible
+	 */
+	function setCogVisible(cogId, visible) {
+		if (!map?.getLayer(cogId)) return;
+		const tiled = map.getSource(cogId)?.type === 'raster';
+		if (tiled) map.setLayoutProperty(cogId, 'visibility', visible ? 'visible' : 'none');
+		map.setPaintProperty(cogId, 'raster-opacity', visible ? 0.85 : 0);
+	}
+
 	function toggleZonesLayer(visible) {
 		showZonesLayer = visible;
 		for (const id of ['zones-fill', 'zones-line', 'zones-label']) {
@@ -1808,9 +1820,8 @@
 							id: sourceId,
 							type: 'raster',
 							source: sourceId,
-							// Keep visibility: visible so MapLibre pre-fetches viewport tiles now.
-							// Opacity 0 = invisible; flip to 0.85 when user selects the layer.
-							layout: { visibility: 'visible' },
+							// Hidden until selected — see setCogVisible (avoids N-layer tile storms).
+							layout: { visibility: 'none' },
 							paint: { 'raster-opacity': 0 }
 						},
 						beforeId
@@ -3093,10 +3104,8 @@
 			setLayerVisibility(`vec-${id}-line`, visible);
 			setLayerVisibility(`vec-${id}-label`, visible);
 		} else {
-			// COG: use opacity so tiles keep streaming even when eye-toggled off
 			cogVisibility = { ...cogVisibility, [id]: visible };
-			const cogId = `cog-${id}`;
-			if (map?.getLayer(cogId)) map.setPaintProperty(cogId, 'raster-opacity', visible ? 0.85 : 0);
+			setCogVisible(`cog-${id}`, visible);
 		}
 	}
 

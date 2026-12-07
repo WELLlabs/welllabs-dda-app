@@ -148,17 +148,11 @@ def test_village_lookup_s3_candidate_keys_prefer_new_then_legacy():
 
 
 def test_index_state_count_skips_numeric_junk():
-    from app.shared.watersheds import _index_state_count
+    from app.shared.village_store import state_text_and_key
 
-    rows = [
-        {"state": "andhra pradesh"},
-        {"state": "Assam"},
-        {"state": "0.0"},
-        {"state": "28"},
-        {"state": None},
-        {"state": "andhra pradesh"},
-    ]
-    assert _index_state_count(rows) == 2
+    raw = ["andhra pradesh", "Assam", "0.0", "28", None, "andhra pradesh"]
+    keys = {state_text_and_key(s)[1] for s in raw} - {None}
+    assert keys == {"andhra pradesh", "assam"}
 
 
 def test_resolve_village_from_point_uses_fgb_then_union(monkeypatch):
@@ -265,7 +259,8 @@ def test_list_cascade_helpers_filter_index(monkeypatch):
             "state": "tamil nadu",
         },
     ]
-    monkeypatch.setattr(ws, "ensure_village_name_index", lambda **_: fake)
+    monkeypatch.setattr(ws, "_village_store", None)  # restored after the test
+    monkeypatch.setattr(ws, "warm_state_village_centroids_async", lambda _s: None)
     ws._set_village_indexes(list(fake))
     assert ws.list_village_states() == ["karnataka", "tamil nadu"]
     assert ws.list_village_districts("Karnataka") == ["mandya", "tumkur"]

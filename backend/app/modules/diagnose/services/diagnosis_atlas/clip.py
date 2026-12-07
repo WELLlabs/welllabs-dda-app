@@ -400,42 +400,68 @@ def load_level12_subbasins(watershed_geom: dict):
     return load_level12_within(watershed_geom, clip_to_boundary=True)
 
 
-def _nodata_for_dtype(dtype, nodata, src_nodata):
-    """Pick a fill/nodata value that fits the raster dtype (DEM is uint16 but yaml says -9999)."""
-    import numpy as np
+# Longest side (px) of a clipped raster kept for atlas map pages. Pages render at
+# matplotlib's default 100 DPI and a standalone map is ~7 in wide (~700 px embedded),
+# so 1024 loses nothing visible. Full-resolution clips of large watersheds (10k+ px
+# per side × a dozen layers) OOM-killed the API worker mid-export.
+ATLAS_MAX_RASTER_PX = 1024
 
-    candidate = nodata if nodata is not None else src_nodata
-    if candidate is None:
-        return None
-    try:
-        if np.issubdtype(dtype, np.integer):
-            info = np.iinfo(dtype)
-            if candidate < info.min or candidate > info.max:
-                return int(0)
+
+def _read_clip_downsampled(src, geom, max_px: int = ATLAS_MAX_RASTER_PX):
+    """Masked read of band 1 over *geom* (in src CRS), capped at *max_px* per side.
+
+    Equivalent to ``rasterio.mask.mask(crop=True, filled=False)`` but decimated via
+    ``out_shape`` (GDAL serves COG overviews), so memory and S3 transfer stay bounded.
+    """
+    import math
+
+    import numpy as np
+    from affine import Affine
+    from rasterio.enums import Resampling
+    from rasterio.features import bounds as feature_bounds
+    from rasterio.features import geometry_mask
+    from rasterio.windows import Window, from_bounds, intersection
+
+    left, bottom, right, top = feature_bounds(geom)
+    win = from_bounds(left, bottom, right, top, transform=src.transform)
+    col0, row0 = math.floor(win.col_off), math.floor(win.row_off)
+    win = Window(
+        col0,
+        row0,
+        math.ceil(win.col_off + win.width) - col0,
+        math.ceil(win.row_off + win.height) - row0,
+    )
+    # Raises WindowError when the watershed misses the raster — callers treat as no map.
+    win = intersection(win, Window(0, 0, src.width, src.height))
+    win_w, win_h = int(win.width), int(win.height)
+
+    scale = max(1.0, max(win_w, win_h) / float(max_px))
+    out_w = max(1, int(round(win_w / scale)))
+    out_h = max(1, int(round(win_h / scale)))
+
+    arr = src.read(
+        1,
+        window=win,
+        out_shape=(out_h, out_w),
+        resampling=Resampling.nearest,  # keep categorical class values intact
+    )
+    out_transform = src.window_transform(win) * Affine.scale(win_w / out_w, win_h / out_h)
+
+    outside = geometry_mask([geom], out_shape=(out_h, out_w), transform=out_transform)
+    mask = outside
+    if src.nodata is not None:
+        if isinstance(src.nodata, float) and np.isnan(src.nodata):
+            mask = mask | np.isnan(arr)
         else:
-            # floats accept nan as display nodata; keep configured value when in range
-            return candidate
-    except Exception:
-        return None
-    return candidate
+            mask = mask | (arr == src.nodata)
+    return np.ma.array(arr, mask=mask), out_transform
 
 
 def _finalize_raster_clip(src, geom, cfg: LayerConfig) -> dict[str, Any] | None:
     import numpy as np
-    from rasterio.mask import mask as rio_mask
     from rasterio.transform import array_bounds
 
-    dtype = src.dtypes[0] if src.dtypes else src.dtypes
-    nodata = _nodata_for_dtype(dtype, cfg.nodata, src.nodata)
-    # Prefer unfilled mask so outside-polygon cells stay masked without dtype-incompatible fills.
-    try:
-        out_image, out_transform = rio_mask(src, [geom], crop=True, filled=False)
-        data = np.ma.array(out_image[0], mask=np.ma.getmaskarray(out_image[0]))
-    except Exception:
-        fill = 0 if nodata is None else nodata
-        out_image, out_transform = rio_mask(src, [geom], crop=True, nodata=fill, filled=True)
-        data = out_image[0]
-        data = np.ma.masked_equal(data, fill)
+    data, out_transform = _read_clip_downsampled(src, geom)
 
     display_nodata = cfg.nodata if cfg.nodata is not None else src.nodata
     if display_nodata is not None:
