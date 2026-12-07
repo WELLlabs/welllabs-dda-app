@@ -400,12 +400,11 @@ def load_level12_subbasins(watershed_geom: dict):
     return load_level12_within(watershed_geom, clip_to_boundary=True)
 
 
-# Longest side (px) of a clipped raster kept for atlas map pages. A page map is
-# ~1500 px wide at print DPI, so 2048 loses nothing visible. Full-resolution clips
-# of large watersheds (10k+ px per side × a dozen layers held at once, plus a
-# float64 RGBA LULC underlay) exhausted RAM and got the API worker OOM-killed
-# mid-export → "Stream ended unexpectedly" / nginx upstream errors.
-ATLAS_MAX_RASTER_PX = 2048
+# Longest side (px) of a clipped raster kept for atlas map pages. Pages render at
+# matplotlib's default 100 DPI and a standalone map is ~7 in wide (~700 px embedded),
+# so 1024 loses nothing visible. Full-resolution clips of large watersheds (10k+ px
+# per side × a dozen layers) OOM-killed the API worker mid-export.
+ATLAS_MAX_RASTER_PX = 1024
 
 
 def _read_clip_downsampled(src, geom, max_px: int = ATLAS_MAX_RASTER_PX):

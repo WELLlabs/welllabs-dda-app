@@ -616,7 +616,7 @@ def _run_atlas_export(project_id: str, progress: PackageProgress) -> dict:
     """Build atlas PDF on disk; return download metadata for SSE done event."""
     import re
 
-    from app.modules.diagnose.services.diagnosis_atlas import build_atlas_pdf
+    from app.modules.diagnose.services.diagnosis_atlas.isolated import build_atlas_pdf_isolated
 
     with db_cursor() as cur:
         cur.execute(f"{_DETAIL_SELECT} WHERE p.id = %(id)s", {"id": project_id})
@@ -637,12 +637,14 @@ def _run_atlas_export(project_id: str, progress: PackageProgress) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / filename
 
-    build_atlas_pdf(
+    # Child process: memory is returned to the OS afterwards, and an OOM kills only
+    # the export (clear error) instead of the API worker (dropped SSE + 502s).
+    build_atlas_pdf_isolated(
         project=project,
         observation_zones=zones,
         hypotheses=hypotheses,
         output_path=out_path,
-        progress=progress,
+        on_progress=progress.emit,
     )
     return {
         "filename": filename,
@@ -686,7 +688,8 @@ async def export_diagnosis_pdf_stream(
                 lambda: _run_atlas_export(project_id, progress),
             )
             await queue.put({"type": "done", "percent": 100, "result": result})
-        except ValueError as exc:
+        except (ValueError, RuntimeError) as exc:
+            # RuntimeError = user-facing message from the isolated export child.
             await queue.put({"type": "error", "message": str(exc)})
         except Exception as exc:
             await queue.put({"type": "error", "message": f"PDF export failed: {exc}"})

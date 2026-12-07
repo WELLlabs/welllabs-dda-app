@@ -564,7 +564,7 @@ def _draw_lulc_underlay(ax, watershed_geom: dict, results: dict | None, extent: 
             return False
 
         arr = np.ma.array(raster["array"])
-        rgba = np.zeros((arr.shape[0], arr.shape[1], 4), dtype=float)
+        rgba = np.zeros((arr.shape[0], arr.shape[1], 4), dtype=np.uint8)  # 8× smaller than float64
         for entry_cls in cfg.classes:
             val = entry_cls.value
             if val is None or (cfg.nodata is not None and val == cfg.nodata):
@@ -580,7 +580,7 @@ def _draw_lulc_underlay(ax, watershed_geom: dict, results: dict | None, extent: 
             rgb[3] = 0.55
             mask = arr == val
             if np.any(mask):
-                rgba[mask] = rgb
+                rgba[mask] = np.round(np.asarray(rgb) * 255).astype(np.uint8)
         lulc_extent = raster.get("extent") or extent
         ax.imshow(rgba, extent=lulc_extent, origin="upper", interpolation="nearest", zorder=1)
         return True
@@ -645,7 +645,8 @@ def _plot_raster_layer(
 
         legend_handles = []
         if cfg and cfg.render_type == "categorical" and cfg.classes:
-            rgba = np.zeros((data.shape[0], data.shape[1], 4), dtype=float)
+            # uint8 RGBA: 4 B/px vs 32 B/px for float64 — same rendering, 8× less memory.
+            rgba = np.zeros((data.shape[0], data.shape[1], 4), dtype=np.uint8)
             seen = set()
             for entry_cls in cfg.classes:
                 val = entry_cls.value
@@ -663,7 +664,7 @@ def _plot_raster_layer(
                 mask = data == val
                 if not np.any(mask):
                     continue
-                rgba[mask] = rgb
+                rgba[mask] = np.round(np.asarray(rgb) * 255).astype(np.uint8)
                 label = entry_cls.label or str(val)
                 if label not in seen and "Background" not in label and "No Data" not in label:
                     legend_handles.append(mpatches.Patch(color=color, label=label))
