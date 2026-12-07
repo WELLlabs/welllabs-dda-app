@@ -18,8 +18,14 @@ ExecStart=/opt/welllabs/current/backend/venv/bin/uvicorn \
     --proxy-headers \
     --forwarded-allow-ips=* \
     --timeout-keep-alive 75 \
+    --timeout-worker-healthcheck 120 \
     --access-log \
     --log-level info
+
+# --timeout-worker-healthcheck: the multi-worker supervisor pings each worker and
+# SIGKILLs it if the pong (answered from a Python thread, so it needs the GIL)
+# takes longer than this. Default is 5s; atlas PDF builds + tile renders can hold
+# the GIL past that, so the worker was killed mid-export → "Stream ended unexpectedly".
 
 ExecReload=/bin/kill -HUP $MAINPID
 

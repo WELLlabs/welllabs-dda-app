@@ -1,6 +1,7 @@
 import httpx
 import boto3
 import json
+import logging
 import math
 import time
 import asyncio
@@ -19,6 +20,8 @@ from rasterio.warp import transform_geom
 from rio_tiler.io import Reader
 from rio_tiler.models import ImageData
 from shapely.geometry import shape as shp_shape
+
+logger = logging.getLogger(__name__)
 
 # Cap heavy clip/analysis work per worker.
 #
@@ -1115,6 +1118,7 @@ async def proxy_cog_tile(
     z: int,
     x: int,
     y: int,
+    request: Request,
     bbox: str | None = None,
     project_id: str | None = None,
     user: dict = Depends(get_current_user),
@@ -1154,13 +1158,18 @@ async def proxy_cog_tile(
                 return Response(
                     content=cached,
                     media_type="image/png",
-                    headers={"Cache-Control": "public, max-age=3600"},
+                    headers={"Cache-Control": "private, max-age=3600"},
                 )
 
             # Cap concurrent tile renders so MapLibre tile storms cannot saturate
             # the thread pool and starve /projects / auth (Cloudflare 502).
+            content: bytes | None = None
             try:
                 async with _tile_sem:
+                    # MapLibre cancels tiles that scroll out of view; don't burn a
+                    # render slot (and GIL time) on a response nobody will read.
+                    if await request.is_disconnected():
+                        return Response(status_code=499)
                     elev_range = None
                     if layer_cfg and layer_cfg.render_type == "continuous":
                         elev_range = await asyncio.wait_for(
@@ -1184,9 +1193,21 @@ async def proxy_cog_tile(
                             timeout=_TILE_RENDER_TIMEOUT_S,
                         )
                     except Exception:
-                        content = _TRANSPARENT_TILE
+                        logger.warning(
+                            "COG tile render failed %s z=%s x=%s y=%s", layer_id, z, x, y,
+                            exc_info=True,
+                        )
             except asyncio.TimeoutError:
-                content = _TRANSPARENT_TILE
+                logger.warning("COG tile render timed out %s z=%s x=%s y=%s", layer_id, z, x, y)
+
+            if content is None:
+                # Transient failure (timeout / S3 hiccup under load). Never cache it —
+                # previously a blank tile was cached in-process and in the browser for
+                # 1 h, leaving permanent holes. 503 + no-store lets MapLibre retry.
+                return Response(
+                    status_code=503,
+                    headers={"Cache-Control": "no-store", "Retry-After": "2"},
+                )
 
             _tile_cache_set(cache_key, content)
             return Response(
