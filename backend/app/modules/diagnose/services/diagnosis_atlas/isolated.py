@@ -15,7 +15,9 @@ from __future__ import annotations
 import fcntl
 import logging
 import multiprocessing as mp
+import os
 import queue as queue_mod
+import threading
 import signal
 import tempfile
 from collections.abc import Callable
@@ -28,10 +30,24 @@ log = logging.getLogger(__name__)
 _LOCK_PATH = Path(tempfile.gettempdir()) / "welllabs-atlas-export.lock"
 # Hard cap so a wedged build cannot hold the lock forever.
 EXPORT_TIMEOUT_S = 20 * 60
+# Kill the child (clean error) before it can push a small host into swapless
+# thrashing. Nal Sarovar peaks ~750 MB; beta has ~800 MB free beside 2 workers.
+EXPORT_MAX_RSS_MB = int(os.environ.get("ATLAS_EXPORT_MAX_RSS_MB", "900"))
+
+
+class ExportCancelled(Exception):
+    """The client went away; the child was stopped."""
 
 
 def _child(project: dict, zones: list, hypotheses: list, output_path: str, q) -> None:
     """Child entry point (spawned — fresh interpreter, no inherited threads/GDAL state)."""
+    # If the host still runs out of memory, the kernel should kill this export —
+    # not an API worker or Postgres.
+    try:
+        with open("/proc/self/oom_score_adj", "w") as fh:
+            fh.write("1000")
+    except OSError:
+        pass
     try:
         from app.modules.diagnose.services.diagnosis_atlas import build_atlas_pdf
         from app.modules.diagnose.services.package_progress import PackageProgress
@@ -58,24 +74,46 @@ def build_atlas_pdf_isolated(
     output_path: str | Path,
     on_progress: Callable[[int, str], None] | None = None,
     timeout_s: float = EXPORT_TIMEOUT_S,
+    cancel: threading.Event | None = None,
 ) -> Path:
     """Blocking: build the atlas in a child process, relaying progress events.
 
-    Raises RuntimeError with a user-facing message on failure.
+    Set *cancel* (e.g. when the browser tab closes) to stop waiting / kill the child;
+    raises ExportCancelled then. Raises RuntimeError with a user-facing message on failure.
     """
     out = Path(output_path)
+    cancel = cancel or threading.Event()
     _LOCK_PATH.touch(exist_ok=True)
     with open(_LOCK_PATH, "r+") as lock_fh:
+        told = False
+        while True:
+            try:
+                fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if not told and on_progress:
+                    on_progress(2, "Waiting for another PDF export to finish…")
+                    told = True
+                if cancel.wait(1.0):
+                    raise ExportCancelled()
         try:
-            fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            if on_progress:
-                on_progress(2, "Waiting for another PDF export to finish…")
-            fcntl.flock(lock_fh, fcntl.LOCK_EX)
-        try:
-            return _run_child(project, observation_zones, hypotheses, out, on_progress, timeout_s)
+            return _run_child(
+                project, observation_zones, hypotheses, out, on_progress, timeout_s, cancel
+            )
         finally:
             fcntl.flock(lock_fh, fcntl.LOCK_UN)
+
+
+def _rss_mb(pid: int) -> float | None:
+    """Resident memory of *pid* in MB (Linux /proc); None where unavailable."""
+    try:
+        with open(f"/proc/{pid}/status") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) / 1024.0
+    except OSError:
+        return None
+    return None
 
 
 def _run_child(
@@ -85,6 +123,7 @@ def _run_child(
     out: Path,
     on_progress: Callable[[int, str], None] | None,
     timeout_s: float,
+    cancel: threading.Event,
 ) -> Path:
     import time
 
@@ -101,8 +140,18 @@ def _run_child(
     result: tuple[str, Any, Any] | None = None
     try:
         while True:
+            if cancel.is_set():
+                log.info("atlas export cancelled by client; stopping child %s", proc.pid)
+                raise ExportCancelled()
+            rss = _rss_mb(proc.pid) if proc.pid else None
+            if rss is not None and rss > EXPORT_MAX_RSS_MB:
+                log.warning("atlas export child at %.0f MB > %d MB cap; stopping", rss, EXPORT_MAX_RSS_MB)
+                raise RuntimeError(
+                    "PDF export needed more memory than this server allows and was stopped "
+                    "to keep the site up. Try again later, or ask an admin to raise the limit."
+                )
             try:
-                kind, pct, msg = q.get(timeout=1.0)
+                kind, pct, msg = q.get(timeout=0.5)
             except queue_mod.Empty:
                 if not proc.is_alive():
                     # Drain anything flushed just before exit.
@@ -123,10 +172,10 @@ def _run_child(
             result = (kind, pct, msg)
             break
     finally:
+        if proc.is_alive() and result is not None and result[0] == "done":
+            proc.join(timeout=5)  # finished normally — let it exit cleanly
         if proc.is_alive():
-            proc.join(timeout=5)
-        if proc.is_alive():
-            proc.kill()
+            proc.kill()  # cancelled / over memory cap / timed out / errored
             proc.join(timeout=5)
         q.close()
 
@@ -143,4 +192,4 @@ def _run_child(
     raise RuntimeError(f"PDF export process exited unexpectedly (code {code})")
 
 
-__all__ = ["build_atlas_pdf_isolated", "EXPORT_TIMEOUT_S"]
+__all__ = ["build_atlas_pdf_isolated", "ExportCancelled", "EXPORT_TIMEOUT_S", "EXPORT_MAX_RSS_MB"]

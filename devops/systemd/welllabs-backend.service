@@ -31,6 +31,10 @@ ExecReload=/bin/kill -HUP $MAINPID
 
 Restart=always
 RestartSec=5
+# Default OOMPolicy=stop tears down the WHOLE service when the kernel OOM-kills
+# any one process (a worker or the PDF export child) → ~1 min of 502s for everyone.
+# continue: uvicorn's supervisor just respawns the dead worker.
+OOMPolicy=continue
 
 # Cold import (GDAL/rasterio) + 2 workers can exceed the default 90s start budget
 # on a thrashing host after a failed deploy — that fails CodeDeploy health.

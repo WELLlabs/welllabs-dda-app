@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import sys
 import threading
 import time
 from pathlib import Path
@@ -1133,15 +1134,9 @@ def _rebuild_village_lookup_indexes(records: list[dict]) -> None:
         district_key = str(district_raw).lower()
         districts_by_state.setdefault(state_key, set()).add(district_raw)
         key = (state_key, district_key)
-        bucket = by_sd.setdefault(key, [])
-        bucket.append(
-            {
-                "id": row["id"],
-                "name": row["name"],
-                "district": district_raw,
-                "state": state_text,
-            }
-        )
+        # Reference the shared record (was a per-row copy: ~240 MB extra for
+        # 842k villages, per worker). list_villages_for_district projects fields.
+        by_sd.setdefault(key, []).append(row)
     _village_states_sorted = sorted(states, key=str.lower)
     _village_districts_by_state = {
         s: sorted(ds, key=str.lower) for s, ds in districts_by_state.items()
@@ -1177,12 +1172,16 @@ def _load_village_index_from_cache(path: Path) -> list[dict] | None:
                 vid = str(row.get("id") or "").strip()
                 if not name or not vid:
                     continue
+                # Intern repeated strings: ~842k rows share a few hundred
+                # state/district values and many common names ("Water Body").
+                district = row.get("district") or None
+                state = row.get("state") or None
                 rec = {
                     "id": vid,
-                    "name": name,
-                    "name_l": name.lower(),
-                    "district": row.get("district") or None,
-                    "state": row.get("state") or None,
+                    "name": sys.intern(name),
+                    "name_l": sys.intern(name.lower()),
+                    "district": sys.intern(district) if isinstance(district, str) else district,
+                    "state": sys.intern(state) if isinstance(state, str) else state,
                 }
                 if row.get("lng") is not None and row.get("lat") is not None:
                     rec["lng"] = float(row["lng"])
@@ -1834,6 +1833,16 @@ def list_villages_for_district(
     if q_lower:
         rows = [r for r in rows if q_lower in str(r.get("name") or "").lower()]
     rows.sort(key=lambda r: str(r.get("name") or "").lower())
-    if limit is None:
-        return rows
-    return rows[: max(1, min(int(limit), 10_000))]
+    if limit is not None:
+        rows = rows[: max(1, min(int(limit), 10_000))]
+    # Index buckets hold shared full records — return only the public fields,
+    # and never hand out (mutable) index rows.
+    return [
+        {
+            "id": r["id"],
+            "name": r["name"],
+            "district": r.get("district"),
+            "state": (str(r.get("state")).strip() or None) if r.get("state") else None,
+        }
+        for r in rows
+    ]

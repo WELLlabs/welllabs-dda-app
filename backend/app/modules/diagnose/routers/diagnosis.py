@@ -612,8 +612,11 @@ def _reports_dir(project_id: str) -> Path:
     return Path(settings.packages_dir) / project_id / "reports"
 
 
-def _run_atlas_export(project_id: str, progress: PackageProgress) -> dict:
-    """Build atlas PDF on disk; return download metadata for SSE done event."""
+def _run_atlas_export(project_id: str, progress: PackageProgress, cancel=None) -> dict:
+    """Build atlas PDF on disk; return download metadata for SSE done event.
+
+    *cancel* (threading.Event) stops the export child when the client goes away.
+    """
     import re
 
     from app.modules.diagnose.services.diagnosis_atlas.isolated import build_atlas_pdf_isolated
@@ -645,6 +648,7 @@ def _run_atlas_export(project_id: str, progress: PackageProgress) -> dict:
         hypotheses=hypotheses,
         output_path=out_path,
         on_progress=progress.emit,
+        cancel=cancel,
     )
     return {
         "filename": filename,
@@ -680,14 +684,27 @@ async def export_diagnosis_pdf_stream(
             },
         )
 
+    import threading
+
+    from app.modules.diagnose.services.diagnosis_atlas.isolated import ExportCancelled
+
+    cancel = threading.Event()
+
     async def run_export() -> None:
         progress = PackageProgress(on_event=on_progress)
         try:
             result = await loop.run_in_executor(
                 None,
-                lambda: _run_atlas_export(project_id, progress),
+                lambda: _run_atlas_export(project_id, progress, cancel),
             )
             await queue.put({"type": "done", "percent": 100, "result": result})
+        except asyncio.CancelledError:
+            # Tab closed / navigated away: the SSE generator cancels this task.
+            # Stop the export child instead of letting it run on unseen.
+            cancel.set()
+            raise
+        except ExportCancelled:
+            return
         except (ValueError, RuntimeError) as exc:
             # RuntimeError = user-facing message from the isolated export child.
             await queue.put({"type": "error", "message": str(exc)})
