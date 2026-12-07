@@ -202,16 +202,20 @@ def _add_basemap(ax, *, kind: str = "access") -> bool:
     for source in sources:
         if not source:
             continue
+        # No `with`: its __exit__ joins the worker thread, so a hung tile fetch
+        # blocked here forever and the timeout never took effect.
+        pool = ThreadPoolExecutor(max_workers=1)
         try:
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                fut = pool.submit(_try_source, source)
-                if fut.result(timeout=_BASEMAP_TIMEOUT_S):
-                    return True
+            fut = pool.submit(_try_source, source)
+            if fut.result(timeout=_BASEMAP_TIMEOUT_S):
+                return True
         except FuturesTimeout:
             last_error = TimeoutError(f"basemap timed out after {_BASEMAP_TIMEOUT_S:.0f}s ({kind})")
             log.warning("%s", last_error)
         except Exception as exc:
             last_error = exc
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
     if last_error:
         log.warning("basemap failed (%s): %s", kind, last_error)
     return False
