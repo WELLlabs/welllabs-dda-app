@@ -34,11 +34,15 @@ function setUser(next) {
 async function logout() {
 	try {
 		await apiLogout();
-	} finally {
-		user = null;
+	} catch (err) {
+		console.warn('Sign out request failed', err);
 	}
-	// Common login: also end the authentik session (redirects back to the landing page).
+	// Common login: end the authentik session too, BEFORE clearing `user`. Clearing it
+	// first makes protected pages bounce to /login, which goes straight back to
+	// authentik — still signed in there — and silently signs the user in again.
+	// On success the browser leaves for authentik and this promise never settles.
 	if (await oidcEnabled()) await oidcSignOut();
+	user = null;
 }
 
 export const session = {
