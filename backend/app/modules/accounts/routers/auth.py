@@ -5,8 +5,9 @@ from __future__ import annotations
 import html
 import json
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import HTMLResponse
+from pydantic import BaseModel
 from fastapi_users.router.oauth import (
     CSRF_TOKEN_COOKIE_NAME,
     CSRF_TOKEN_KEY,
@@ -24,7 +25,8 @@ from app.shared.users.auth_setup import (
     oauth_auth_backend,
 )
 from app.shared.users.google_oauth_router import get_google_oauth_router
-from app.shared.users.manager import get_user_manager
+from app.shared.users.manager import UserManager, get_user_manager, oauth_needs_name_setup
+from app.shared.users.oidc import OIDCError, oidc_enabled, verify_id_token
 from app.shared.users.schemas import UserCreate, UserRead, UserUpdate
 
 router = APIRouter()
@@ -61,6 +63,69 @@ router.include_router(
 async def me(user: dict = Depends(get_current_user)):
     """Stable session probe used by the frontend."""
     return user
+
+
+class OIDCSessionRequest(BaseModel):
+    id_token: str
+
+
+@router.get("/oidc/config")
+async def oidc_config():
+    """Public: tells the frontend whether to use the WELL Labs common login."""
+    if not oidc_enabled():
+        return {"enabled": False}
+    return {
+        "enabled": True,
+        "authority": settings.oidc_authority,
+        "client_id": settings.oidc_client_id,
+    }
+
+
+@router.post("/oidc/session")
+async def oidc_session(
+    body: OIDCSessionRequest,
+    request: Request,
+    user_manager: UserManager = Depends(get_user_manager),
+    strategy=Depends(auth_backend.get_strategy),
+):
+    """Exchange a verified authentik ID token for the app's session cookie.
+
+    Users are linked by authentik's `sub` (oauth_account "authentik"); an existing
+    account with the same email is linked on first sign-in so its projects carry over.
+    """
+    try:
+        claims = await verify_id_token(body.id_token)
+    except OIDCError as exc:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)) from exc
+
+    name_setup_token = oauth_needs_name_setup.set(False)
+    try:
+        user = await user_manager.oauth_callback(
+            "authentik",
+            "",
+            str(claims["sub"]),
+            str(claims["email"]).lower(),
+            expires_at=claims.get("exp"),
+            request=request,
+            associate_by_email=True,
+            is_verified_by_default=True,
+        )
+    finally:
+        oauth_needs_name_setup.reset(name_setup_token)
+
+    if not user.is_active:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is deactivated")
+
+    updates: dict = {}
+    name = str(claims.get("name") or claims.get("preferred_username") or "").strip()[:200]
+    if name and not (user.name or "").strip():
+        updates["name"] = name
+    if not user.is_verified:
+        updates["is_verified"] = True
+    if updates:
+        user = await user_manager.user_db.update(user, updates)
+
+    return await auth_backend.login(strategy, user)
 
 
 if google_oauth_client is not None:

@@ -1,6 +1,7 @@
 /** Reactive current-user session store, backed by the HttpOnly session cookie. */
 
 import { me as fetchMe, logout as apiLogout } from '$lib/modules/accounts/api.js';
+import { oidcEnabled, oidcSignOut } from '$lib/shared/oidc.js';
 
 let user = $state(null);
 let loading = $state(true);
@@ -36,6 +37,8 @@ async function logout() {
 	} finally {
 		user = null;
 	}
+	// Common login: also end the authentik session (redirects back to the landing page).
+	if (await oidcEnabled()) await oidcSignOut();
 }
 
 export const session = {

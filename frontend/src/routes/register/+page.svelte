@@ -1,4 +1,6 @@
 <script>
+	import { onMount } from 'svelte';
+	import { oidcEnabled, oidcSignIn } from '$lib/shared/oidc.js';
 	import { register, startGoogleAuth } from '$lib/modules/accounts/api.js';
 	import AuthDismissShell from '$lib/shared/components/auth/AuthDismissShell.svelte';
 	import { appPath } from '$lib/shared/paths.js';
@@ -10,6 +12,20 @@
 	let error = $state('');
 	let checkEmail = $state(false);
 	let googleBusy = $state(false);
+	// WELL Labs common login: sign-up happens on the authentik page.
+	let checkingSso = $state(true);
+
+	onMount(async () => {
+		if (await oidcEnabled()) {
+			try {
+				await oidcSignIn(appPath('/home'));
+				return;
+			} catch (err) {
+				error = String(err?.message ?? err);
+			}
+		}
+		checkingSso = false;
+	});
 
 	async function handleSubmit(e) {
 		e.preventDefault();
@@ -42,6 +58,11 @@
 	<title>Create account · Water Security Toolbox</title>
 </svelte:head>
 
+{#if checkingSso}
+	<div class="relative flex min-h-screen items-center justify-center bg-void font-body text-ink-dim">
+		Redirecting to WELL Labs sign-up…
+	</div>
+{:else}
 <AuthDismissShell labelledBy="register-title">
 	{#if checkEmail}
 		<span class="font-mono text-[11px] uppercase tracking-[0.2em] text-diagnose">Check your email</span>
@@ -134,3 +155,4 @@
 		</p>
 	{/if}
 </AuthDismissShell>
+{/if}
