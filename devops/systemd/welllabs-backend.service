@@ -8,6 +8,8 @@ User=root
 Group=root
 WorkingDirectory=/opt/welllabs/current/backend
 EnvironmentFile=/opt/welllabs/shared/.env
+StandardOutput=append:/opt/welllabs/logs/backend.log
+StandardError=append:/opt/welllabs/logs/backend.log
 Environment=PYTHONUNBUFFERED=1
 
 ExecStart=/opt/welllabs/current/backend/venv/bin/uvicorn \
