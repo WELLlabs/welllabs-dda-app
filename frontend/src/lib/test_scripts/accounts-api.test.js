@@ -150,6 +150,7 @@ describe('accounts api', () => {
 		vi.stubGlobal('window', {
 			location: {
 				href: '',
+				origin: 'https://ai.welllabs.org',
 				replace
 			}
 		});
@@ -160,11 +161,14 @@ describe('accounts api', () => {
 			}
 		});
 		await startGoogleAuth();
-		expect(fetch).toHaveBeenCalledWith('/wst/backend/accounts/auth/google/start', {
+		expect(fetch).toHaveBeenCalledWith(
+			'/wst/backend/accounts/auth/google/start?origin=https%3A%2F%2Fai.welllabs.org',
+			{
 			credentials: 'include',
 			signal: expect.any(AbortSignal),
 			headers: { Accept: 'text/html' }
-		});
+			}
+		);
 		expect(replace).toHaveBeenCalledWith('https://accounts.google.com/o/oauth2/v2/auth?x=1');
 	});
 
