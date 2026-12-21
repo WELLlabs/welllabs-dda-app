@@ -66,6 +66,49 @@ Also add **Authorized JavaScript origins**:
 | Beta (dev) | `dev` | `https://beta.welllabs.org` |
 | Production | `main` | `https://ai.welllabs.org` |
 
+## WELL Labs common login (authentik) — beta
+
+When `OIDC_AUTHORITY` and `OIDC_CLIENT_ID` are set (beta secret only for now), sign-in goes
+through the shared authentik login instead of the built-in forms. Without them, nothing changes.
+
+Flow:
+
+1. `/login` and `/register` fetch `GET /wst/backend/accounts/auth/oidc/config`; if enabled they
+   redirect to authentik (Authorization Code + PKCE, public client, `oidc-client-ts`).
+   Protected pages already send signed-out users to `/login?next=…`, so they land back on the same page.
+2. Authentik returns to `/wst/auth/callback`, which completes the code exchange and posts the
+   **ID token** to `POST /wst/backend/accounts/auth/oidc/session`.
+3. The backend verifies it against authentik's JWKS (signature, issuer, audience = Client ID,
+   expiry), finds or creates the user, and sets the usual `dda_session` cookie. All other APIs are unchanged.
+
+User linking: `oauth_account` row with `oauth_name = 'authentik'`, `account_id = sub` (the authentik
+user UUID). On first sign-in an existing account with the same email is linked, so its projects
+carry over. New users are created verified, with the name from the token.
+
+Sign out clears the app cookie, then calls authentik's end-session endpoint (invalidation flow),
+which returns to `https://beta.welllabs.org/wst/`.
+
+### Authentik application (admin)
+
+| Field | Value |
+|-------|-------|
+| Name / slug | Water Security Toolbox (beta) / `wst-beta` |
+| Client type | Public |
+| Authorization flow | `default-provider-authorization-implicit-consent` |
+| Invalidation flow | `default-invalidation-flow` |
+| Redirect URIs (Strict) | `https://beta.welllabs.org/wst/auth/callback`, `https://beta.welllabs.org/wst/`, plus `http://localhost:5173/wst/auth/callback`, `http://localhost:5173/wst/` for dev |
+| Signing key | authentik Self-signed Certificate |
+| Subject mode | Based on the User's UUID |
+
+Then add to the beta Secrets Manager secret and redeploy `dev`:
+
+```json
+"OIDC_AUTHORITY": "https://auth.welllabs.org/application/o/wst-beta/",
+"OIDC_CLIENT_ID": "<client id from admin>"
+```
+
+Local dev: put the same two keys in `backend/.env` and use port 5173 (5174 is not registered).
+
 ## Schema notes
 
 - `users` — FastAPI Users fields (`email`, `hashed_password`, `is_active`, `is_superuser`,

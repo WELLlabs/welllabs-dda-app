@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
+vi.mock('$lib/shared/oidc.js', () => ({ oidcEnabled: async () => false, oidcSignOut: async () => true }));
 
 function deferred() {
 	let resolve;

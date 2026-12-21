@@ -2,6 +2,7 @@
 
 import { logout as apiLogout } from '$lib/modules/accounts/api.js';
 import { apiPath } from '$lib/shared/paths.js';
+import { oidcEnabled, oidcSignOut } from '$lib/shared/oidc.js';
 
 let user = $state(null);
 let loading = $state(true);
@@ -65,10 +66,16 @@ function setUser(next) {
 async function logout() {
 	try {
 		await apiLogout();
-	} finally {
-		generation++;
-		user = null;
+	} catch (err) {
+		console.warn('Sign out request failed', err);
 	}
+	// Common login: end the authentik session too, BEFORE clearing `user`. Clearing it
+	// first makes protected pages bounce to /login, which goes straight back to
+	// authentik — still signed in there — and silently signs the user in again.
+	// On success the browser leaves for authentik and this promise never settles.
+	if (await oidcEnabled()) await oidcSignOut();
+	generation++;
+	user = null;
 }
 
 export const session = {

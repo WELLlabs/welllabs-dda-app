@@ -1,0 +1,13 @@
+# Installed to /etc/logrotate.d/welllabs by devops/scripts/after_install.sh.
+# copytruncate: systemd (StandardOutput=append:) keeps the file open, so the
+# file must be truncated in place rather than moved.
+/opt/welllabs/logs/*.log {
+    daily
+    rotate 7
+    maxsize 200M
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+}

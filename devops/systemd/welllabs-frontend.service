@@ -7,6 +7,8 @@ User=root
 Group=root
 WorkingDirectory=/opt/welllabs/current/frontend
 EnvironmentFile=/opt/welllabs/shared/.env
+StandardOutput=append:/opt/welllabs/logs/frontend.log
+StandardError=append:/opt/welllabs/logs/frontend.log
 Environment=NODE_ENV=production
 Environment=PORT=3000
 # adapter-node CSRF / absolute URLs — ORIGIN is mirrored from FRONTEND_ORIGIN in AfterInstall

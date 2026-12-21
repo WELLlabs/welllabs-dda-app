@@ -4,7 +4,8 @@ psycopg[binary,pool]>=3.2.0
 geojson-pydantic>=1.1.0
 pydantic-settings>=2.6.0
 httpx>=0.28.0
-qfieldcloud-sdk>=0.9.0
+# <0.19: 0.19.0 upload_files() passes str names to upload_file(), which calls .as_posix() → AttributeError
+qfieldcloud-sdk>=0.9.0,<0.19
 aioboto3>=13.0.0
 python-multipart>=0.0.12
 shapely>=2.0.0
@@ -17,9 +18,10 @@ bcrypt>=4.2.0
 email-validator>=2.2.0
 geopandas>=1.0.0
 pyproj>=3.6.0
-PyJWT>=2.13.0
+PyJWT[crypto]>=2.13.0
 fastapi-users[sqlalchemy]>=14.0.0
-sqlalchemy[asyncio]>=2.0.36
+# <2.1: fastapi-users-db-sqlalchemy 7.0.0 does not support 2.1; without the cap pip backtracks for a long time
+sqlalchemy[asyncio]>=2.0.36,<2.1
 asyncpg>=0.30.0
 httpx-oauth>=0.16.0
 reportlab>=4.2.0

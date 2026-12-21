@@ -73,6 +73,17 @@ class Settings(BaseSettings):
     google_oauth_client_id: str = ""
     google_oauth_client_secret: str = ""
 
+    # WELL Labs common login (authentik OIDC). When both are set the app signs
+    # users in through authentik instead of its own email/password forms.
+    # Authority must end with a slash, e.g. https://auth.welllabs.org/application/o/wst-beta/
+    # VITE_OIDC_* names are accepted too (same values the skill's .env uses).
+    oidc_authority: str = Field(
+        default="", validation_alias=AliasChoices("OIDC_AUTHORITY", "VITE_OIDC_AUTHORITY")
+    )
+    oidc_client_id: str = Field(
+        default="", validation_alias=AliasChoices("OIDC_CLIENT_ID", "VITE_OIDC_CLIENT_ID")
+    )
+
     model_config = {"env_file": ".env", "extra": "ignore"}
 
     @field_validator("odk_project_id", mode="before")

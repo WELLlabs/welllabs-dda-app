@@ -6,6 +6,7 @@
 	import { session } from '$lib/shared/session.svelte.js';
 	import AuthDismissShell from '$lib/shared/components/auth/AuthDismissShell.svelte';
 	import { appPath, isGoogleOAuthCallback } from '$lib/shared/paths.js';
+	import { oidcEnabled, oidcSignIn } from '$lib/shared/oidc.js';
 
 	let email = $state('');
 	let password = $state('');
@@ -15,9 +16,26 @@
 	let resendMsg = $state('');
 	let googleBusy = $state(false);
 	let completingOAuth = $state(false);
+	// WELL Labs common login: when enabled, this page only forwards to authentik.
+	let checkingSso = $state(true);
+	let ssoError = $state('');
+
+	async function startSso() {
+		ssoError = '';
+		try {
+			await oidcSignIn(appPath(page.url.searchParams.get('next') || '/home'));
+		} catch (err) {
+			ssoError = String(err?.message ?? err);
+		}
+	}
 
 	// If OAuth returned here with the callback URL stuffed into ?next=, resume it.
-	onMount(() => {
+	onMount(async () => {
+		if (await oidcEnabled()) {
+			await startSso();
+			return;
+		}
+		checkingSso = false;
 		if (page.url.searchParams.get('oauth_error') === '1') {
 			const detail = page.url.searchParams.get('oauth_detail') || '';
 			const localCallback = `${window.location.origin}${appPath('/backend/accounts/auth/google/callback')}`;
@@ -94,7 +112,16 @@
 	<title>Sign in · Water Security Toolbox</title>
 </svelte:head>
 
-{#if completingOAuth}
+{#if checkingSso}
+	<div class="relative flex min-h-screen flex-col items-center justify-center gap-3 bg-void font-body text-ink-dim">
+		{#if ssoError}
+			<p class="m-0">Could not open the WELL Labs sign-in page: {ssoError}</p>
+			<button type="button" class="cursor-pointer text-diagnose hover:underline" onclick={startSso}>Try again</button>
+		{:else}
+			Redirecting to WELL Labs sign-in…
+		{/if}
+	</div>
+{:else if completingOAuth}
 	<div class="relative flex min-h-screen items-center justify-center bg-void font-body text-ink-dim">
 		Completing Google sign-in…
 	</div>

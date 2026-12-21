@@ -484,9 +484,35 @@ else
 fi
 echo "  ✓ Nginx is running."
 
+mkdir -p /opt/welllabs/logs
 cp "$RELEASE_DIR/devops/systemd/welllabs-backend.service"  /etc/systemd/system/
 cp "$RELEASE_DIR/devops/systemd/welllabs-frontend.service" /etc/systemd/system/
 systemctl daemon-reload
+
+# Log rotation for the systemd append: log files
+# sed strips CRLF (repo files may be committed from Windows); logrotate rejects "daily\r".
+sed 's/\r$//' "$RELEASE_DIR/devops/logrotate/welllabs" > /etc/logrotate.d/welllabs
+chmod 644 /etc/logrotate.d/welllabs
+logrotate -d /etc/logrotate.d/welllabs >/dev/null 2>&1 \
+  || echo "WARN: logrotate config check failed — run: logrotate -d /etc/logrotate.d/welllabs"
+
+# CloudWatch agent: ship backend/frontend/nginx/syslog logs.
+# Log group prefix comes from the CodeDeploy group name:
+#   well-labs-dda-product-<env>-deployment-group -> /well-labs-dda-product-<env>/...
+# Non-fatal: a CloudWatch problem must never fail the app deploy.
+CW_CTL=/opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl
+CW_CONF=/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.d/file_welllabs-dda.json
+LOG_PREFIX="${DEPLOYMENT_GROUP_NAME%-deployment-group}"
+if [ -x "$CW_CTL" ] && [ -n "$LOG_PREFIX" ]; then
+  echo "Configuring CloudWatch agent (log prefix: /${LOG_PREFIX})..."
+  mkdir -p "$(dirname "$CW_CONF")"
+  sed -e 's/\r$//' -e "s|__LOG_PREFIX__|${LOG_PREFIX}|g" \
+    "$RELEASE_DIR/devops/cloudwatch/amazon-cloudwatch-agent.json" > "$CW_CONF"
+  "$CW_CTL" -a fetch-config -m ec2 -c "file:$CW_CONF" -s \
+    || echo "WARN: CloudWatch agent reload failed — logs may not ship"
+else
+  echo "WARN: CloudWatch agent not installed or DEPLOYMENT_GROUP_NAME unset — skipping log shipping config"
+fi
 
 # Pre-pull PyQGIS image so first QField package does not block on a multi-GB download.
 if command -v docker >/dev/null 2>&1; then
