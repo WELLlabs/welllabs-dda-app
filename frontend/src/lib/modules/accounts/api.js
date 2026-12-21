@@ -86,7 +86,9 @@ export async function resetPassword(token, password) {
  * Then navigates to Google with the authorization URL from that response.
  */
 export async function startGoogleAuth() {
-	const startUrl = `${API}/auth/google/start`;
+	// Tell the API which host we are on: behind Cloudflare it may see another hostname,
+	// and Google must return to this one (CSRF + session cookies live here).
+	const startUrl = `${API}/auth/google/start?origin=${encodeURIComponent(window.location.origin)}`;
 	let res;
 	try {
 		res = await fetch(startUrl, {

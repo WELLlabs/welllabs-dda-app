@@ -19,6 +19,7 @@ from httpx_oauth.exceptions import GetIdEmailError
 from starlette.responses import HTMLResponse, Response
 
 from app.shared.config import settings
+from app.shared.oauth_redirect import oauth_return_origin
 from app.shared.users.db import User
 from app.shared.users.manager import get_user_manager, oauth_needs_name_setup
 
@@ -95,9 +96,14 @@ class RedirectCookieTransport(CookieTransport):
 
     async def get_login_response(self, token: str) -> Response:
         base = settings.frontend_base_path  # "/wst" (matches kit.paths.base)
-        origin = settings.public_app_origin
+        # The host sign-in started on (from the signed OAuth state): the cookie below is
+        # set on the callback's host, which is that same host.
+        return_origin = oauth_return_origin.get()
+        origin = return_origin or settings.public_app_origin
         if oauth_needs_name_setup.get():
             dest = f"{origin}{base}/complete-profile"
+        elif return_origin:
+            dest = f"{origin}{base}/home"
         elif self.post_login_redirect_url.startswith("http"):
             dest = self.post_login_redirect_url
         else:

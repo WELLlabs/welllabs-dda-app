@@ -5,7 +5,7 @@ from __future__ import annotations
 import html
 import json
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 from fastapi_users.router.oauth import (
@@ -17,7 +17,7 @@ from fastapi_users.router.oauth import (
 
 from app.shared.auth import get_current_user
 from app.shared.config import settings
-from app.shared.oauth_redirect import oauth_callback_redirect_uri
+from app.shared.oauth_redirect import STATE_ORIGIN_KEY, browser_origin, oauth_callback_redirect_uri
 from app.shared.users.auth_setup import (
     auth_backend,
     fastapi_users,
@@ -132,17 +132,26 @@ if google_oauth_client is not None:
     # Browser-friendly OAuth entry (sets CSRF cookie + redirects to Google).
     # Prefer over /authorize JSON for sign-in buttons — avoids fetch/cookie edge cases.
     @router.get("/google/start")
-    async def google_oauth_browser_start(request: Request) -> HTMLResponse:
+    async def google_oauth_browser_start(
+        request: Request, origin: str | None = Query(None)
+    ) -> HTMLResponse:
         """Start Google OAuth in the browser.
 
         Returns HTML with a client-side redirect instead of HTTP 302.
         Cloudflare (and some other proxies) follow 302s to Google server-side
         and serve accounts.google.com HTML on our domain — that breaks the
         account picker and leaves the CSRF cookie unset.
+
+        ``origin`` is the browser's own origin (window.location.origin). Google must send
+        the user back to that host: the CSRF cookie set here lives there, and so will the
+        session cookie. It is kept in the signed state for the callback.
         """
-        redirect_uri = oauth_callback_redirect_uri(request)
+        start_origin = browser_origin(request, origin)
+        redirect_uri = oauth_callback_redirect_uri(request, start_origin)
         csrf_token = generate_csrf_token()
         state_data = {CSRF_TOKEN_KEY: csrf_token}
+        if start_origin:
+            state_data[STATE_ORIGIN_KEY] = start_origin
         state = generate_state_token(state_data, settings.auth_jwt_secret)
         authorization_url = await google_oauth_client.get_authorization_url(
             redirect_uri,

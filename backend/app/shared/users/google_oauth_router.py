@@ -25,7 +25,10 @@ from fastapi_users.router.oauth import (
 )
 
 from app.shared.oauth_redirect import (
+    STATE_ORIGIN_KEY,
+    browser_origin,
     oauth_callback_redirect_uri,
+    oauth_return_origin,
     RequestAwareOAuth2AuthorizeCallback,
 )
 
@@ -58,11 +61,17 @@ def get_google_oauth_router(
         response_model=OAuth2AuthorizeResponse,
     )
     async def authorize(
-        request: Request, response: Response, scopes: list[str] = Query(None)
+        request: Request,
+        response: Response,
+        scopes: list[str] = Query(None),
+        origin: str | None = Query(None),
     ) -> OAuth2AuthorizeResponse:
-        authorize_redirect_url = oauth_callback_redirect_uri(request)
+        start_origin = browser_origin(request, origin)
+        authorize_redirect_url = oauth_callback_redirect_uri(request, start_origin)
         csrf_token = generate_csrf_token()
         state_data: dict[str, str] = {CSRF_TOKEN_KEY: csrf_token}
+        if start_origin:
+            state_data[STATE_ORIGIN_KEY] = start_origin
         state = generate_state_token(state_data, state_secret)
         authorization_url = await oauth_client.get_authorization_url(
             authorize_redirect_url,
@@ -178,7 +187,12 @@ def get_google_oauth_router(
                 detail=ErrorCode.LOGIN_BAD_CREDENTIALS,
             )
 
-        response = await backend.login(strategy, user)
+        # Send the browser back to the host it signed in on: the session cookie is set there.
+        origin_token = oauth_return_origin.set(state_data.get(STATE_ORIGIN_KEY))
+        try:
+            response = await backend.login(strategy, user)
+        finally:
+            oauth_return_origin.reset(origin_token)
         await user_manager.on_after_login(user, request, response)
         return response
 
