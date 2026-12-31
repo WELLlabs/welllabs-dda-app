@@ -1,12 +1,19 @@
 <script>
 	import { onMount } from 'svelte';
+	import { dev } from '$app/environment';
+	import { afterNavigate } from '$app/navigation';
 	import '../app.css';
+	import { startAnalytics } from '$lib/shared/analytics.js';
 	import { session } from '$lib/shared/session.svelte.js';
 
 	let { children } = $props();
 
 	onMount(() => {
 		session.loadSession();
+	});
+
+	afterNavigate(({ to }) => {
+		if (!dev && to) startAnalytics(to.url.pathname);
 	});
 </script>
 
